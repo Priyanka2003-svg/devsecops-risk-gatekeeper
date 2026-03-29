@@ -61,13 +61,13 @@ def main():
 
     # ── Determine source code ─────────────────────────────────────────────
     if args.file:
-        with open(args.file) as fh:
+        with open(args.file, encoding="utf-8", errors="replace") as fh:
             source = fh.read()
         print(f"\n📂  Analysing file: {args.file}")
 
     elif args.sample:
         sample_path = os.path.join(ROOT, "sample_code", f"{args.sample}.py")
-        with open(sample_path) as fh:
+        with open(sample_path, encoding="utf-8", errors="replace") as fh:
             source = fh.read()
         print(f"\n📦  Using built-in sample: {args.sample}.py")
 
@@ -95,4 +95,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()"# test" 
