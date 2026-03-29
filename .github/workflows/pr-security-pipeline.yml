@@ -1,0 +1,128 @@
+name: PR Security Risk Pipeline
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  security-analysis:
+    name: DevSecOps Risk Assessment
+    runs-on: ubuntu-latest
+
+    permissions:
+      pull-requests: write
+      issues: write
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      # ── Optional: SonarQube ────────────────────────────────────────────
+      # Uncomment when you have a SonarQube server configured.
+      # - name: Run SonarQube Scan
+      #   run: |
+      #     sonar-scanner \
+      #       -Dsonar.projectKey=my_project \
+      #       -Dsonar.sources=. \
+      #       -Dsonar.host.url=${{ secrets.SONAR_HOST_URL }} \
+      #       -Dsonar.login=${{ secrets.SONAR_TOKEN }}
+
+      # ── Optional: Trivy ────────────────────────────────────────────────
+      # - name: Run Trivy Dependency Scan
+      #   uses: aquasecurity/trivy-action@master
+      #   with:
+      #     scan-type: 'fs'
+      #     format: 'json'
+      #     output: 'trivy-report.json'
+
+      # ── Optional: TruffleHog ──────────────────────────────────────────
+      # - name: Run Secret Scan
+      #   run: |
+      #     trufflehog filesystem . --json > secrets-report.json
+
+      - name: Train ML Model
+        run: python ml/train.py
+
+      - name: Collect Changed Python Files
+        id: changed
+        run: |
+          # Get all .py files changed in this PR
+          git fetch origin ${{ github.base_ref }}
+          FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- '*.py' | tr '\n' ' ')
+          echo "files=$FILES" >> $GITHUB_OUTPUT
+          echo "Changed Python files: $FILES"
+
+      - name: Run Risk Scoring Engine
+        id: risk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Analyse each changed Python file and pick highest risk score
+          MAX_SCORE=0
+          MAX_FILE=""
+          for FILE in ${{ steps.changed.outputs.files }}; do
+            echo "Analysing $FILE ..."
+            SCORE=$(python -c "
+          import sys
+          sys.path.insert(0,'.')
+          from risk_engine.risk_predictor import predict
+          with open('$FILE') as f: src = f.read()
+          r = predict(src)
+          print(f'{r.risk_score:.1f}')
+          ")
+            echo "  → Risk score: $SCORE"
+            python demo.py --file "$FILE" || true
+          done
+
+      - name: Post Risk Comment on PR
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # This step runs the full report for all changed files and posts to PR
+          for FILE in ${{ steps.changed.outputs.files }}; do
+            python -c "
+          import sys, json, os, requests
+          sys.path.insert(0,'.')
+          from risk_engine.risk_predictor import predict
+          with open('$FILE') as f: src = f.read()
+          r = predict(src)
+          d = r.to_dict()
+
+          emoji = '🔴' if r.risk_label=='HIGH' else ('🟡' if r.risk_label=='MEDIUM' else '🟢')
+          shap_rows = '\n'.join(f'| \`{x[\"feature\"]}\` | {x[\"impact\"]:+.3f} |' for x in d['shap_summary'][:5])
+
+          msg = f'''
+          ### {emoji} DevSecOps Risk Report — \`$FILE\`
+
+          | Metric | Value |
+          |--------|-------|
+          | **Risk Score** | \`{d[\"risk_score\"]}%\` |
+          | **Risk Level** | **{d[\"risk_label\"]}** |
+          | **Decision**   | **{d[\"decision\"]}** |
+          | **Findings**   | {d[\"findings_count\"]} |
+
+          #### Top Risk Drivers (SHAP)
+          | Feature | Impact |
+          |---------|--------|
+          {shap_rows}
+          '''
+
+          token = os.environ['GITHUB_TOKEN']
+          repo  = os.environ['GITHUB_REPOSITORY']
+          pr    = os.environ['GITHUB_REF'].split('/')[-2]
+          url   = f'https://api.github.com/repos/{repo}/issues/{pr}/comments'
+          requests.post(url, headers={'Authorization':f'token {token}'}, json={'body': msg})
+          print('Comment posted.')
+          "
+          done
